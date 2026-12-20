@@ -3,6 +3,7 @@ package com.flx_apps.digitaldetox.features
 import android.content.ContentResolver
 import android.content.Context
 import android.database.ContentObserver
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -160,6 +161,23 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
     private var isCurrentlyExtraDim: Boolean by DataStoreProperty(
         booleanPreferencesKey("${id}_extraDimApplied"), false
     )
+
+    /**
+     * The [Build.FINGERPRINT] of the system that refused to write [EXTRA_DIM], or empty. Some
+     * builds (Samsung's One UI 9 on Android 17) apply the read restriction on hidden settings to
+     * writes as well, WRITE_SECURE_SETTINGS or not. Kept per build, so a system update gets one
+     * more try instead of extra dim staying off for good.
+     */
+    internal var extraDimRefusedOnBuild: String by DataStoreProperty(
+        stringPreferencesKey("${id}_extraDimRefusedOnBuild"), ""
+    )
+
+    /** Whether this build rejected a direct Extra Dim write. */
+    private val directExtraDimRefused: Boolean
+        get() = extraDimRefusedOnBuild == Build.FINGERPRINT
+
+    val isExtraDimRefused: Boolean
+        get() = directExtraDimRefused && !ShizukuUtils.canExecuteCommandsSilently()
 
     /**
      * Whether the extra dim filter should be turned on when the grayscale filter is active.
@@ -391,8 +409,8 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
             return false
         }
         Timber.i("grayscale: system filter was changed from outside (enabled=$enabled mode=$mode), putting it back")
-        Settings.Secure.putInt(contentResolver, DISPLAY_DALTONIZER, 0)
-        Settings.Secure.putInt(contentResolver, DISPLAY_DALTONIZER_ENABLED, 1)
+        putSecureInt(contentResolver, DISPLAY_DALTONIZER, 0)
+        putSecureInt(contentResolver, DISPLAY_DALTONIZER_ENABLED, 1)
         return true
     }
 
@@ -437,7 +455,7 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
         // each effect only goes on when the user asked for it, but both always come back off — so
         // switching one off in the settings cannot leave it stuck until the next app switch
         val grayscale = active && systemGrayscale
-        val dim = active && extraDim
+        val dim = active && extraDim && !isExtraDimRefused
         var success = true
 
         if (grayscale != isDaltonizerApplied) {
@@ -454,12 +472,12 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
             }
 
             // enable/disable grayscale or restore previous state
-            val enabledWritten = Settings.Secure.putInt(
+            val enabledWritten = putSecureInt(
                 contentResolver,
                 DISPLAY_DALTONIZER_ENABLED,
                 if (grayscale) 1 else defaultDaltonizerEnabled
             )
-            val modeWritten = Settings.Secure.putInt(
+            val modeWritten = putSecureInt(
                 contentResolver, DISPLAY_DALTONIZER, if (grayscale) 0 else defaultDaltonizer
             )
             if (enabledWritten && modeWritten) isDaltonizerApplied = grayscale else success = false
@@ -491,7 +509,8 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
      * Extra dim cannot be read back at all since Android 12, so on a fresh start there is no way to
      * ask whether it is on. Writing it off costs one setting write and is the difference between a
      * usable screen and one the user cannot fix from inside the app. The evaluation right after this
-     * puts it back if it is supposed to be on.
+     * puts it back if it is supposed to be on. A system that refuses the write cannot have extra dim
+     * on because of us either, so there is nothing to claim there.
      */
     private fun reclaimStrandedFilters(context: Context) {
         if (!writeSecureSettingsPermission.hasPermissions(context)) return
@@ -502,7 +521,7 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
         ) {
             isDaltonizerApplied = true
         }
-        isCurrentlyExtraDim = true
+        if (!isExtraDimRefused) isCurrentlyExtraDim = true
     }
 
     /**
@@ -517,14 +536,11 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
         if (!writeSecureSettingsPermission.hasPermissions(context)) return
         val contentResolver = context.contentResolver
         if (isDaltonizerApplied) {
-            Settings.Secure.putInt(
-                contentResolver, DISPLAY_DALTONIZER_ENABLED, defaultDaltonizerEnabled
-            )
-            Settings.Secure.putInt(contentResolver, DISPLAY_DALTONIZER, defaultDaltonizer)
+            putSecureInt(contentResolver, DISPLAY_DALTONIZER_ENABLED, defaultDaltonizerEnabled)
+            putSecureInt(contentResolver, DISPLAY_DALTONIZER, defaultDaltonizer)
             isDaltonizerApplied = false
         }
-        // Also cancel any older in-flight Shizuku request to turn Extra Dim on.
-        writeExtraDim(context, false, force = true)
+        setExtraDim(context, false)
     }
 
     /**
@@ -538,68 +554,47 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
      */
     private fun setExtraDim(
         context: Context, extraDim: Boolean
-    ): Boolean = writeExtraDim(context, extraDim)
-
-    /**
-     * Try the ordinary Settings API first. Some Android implementations perform a hidden-key
-     * readability check during putInt(EXTRA_DIM) and throw SecurityException, even when the app
-     * has WRITE_SECURE_SETTINGS. A Shizuku shell can still perform the operation on those devices.
-     *
-     * Shizuku commands finish asynchronously. Only one is allowed in flight, and the latest
-     * requested state is applied afterward so an old "off" cannot overwrite a newer "on".
-     * The cached state changes only after a confirmed successful write.
-     */
-    private val extraDimWriteLock = Any()
-    private var pendingExtraDimWrite: Boolean? = null
-    private var latestExtraDimRequest: Boolean? = null
-
-    private fun writeExtraDim(context: Context, enabled: Boolean, force: Boolean = false): Boolean {
-        synchronized(extraDimWriteLock) {
-            if (pendingExtraDimWrite != null) {
-                latestExtraDimRequest = enabled
-                return true // queued behind the in-flight shell command
+    ): Boolean {
+        synchronized(extraDimLock) {
+            desiredExtraDim = extraDim
+            // Even a request matching the cached state must supersede a pending shell write.
+            if (shellWritePending || isCurrentlyExtraDim == extraDim) return true
+            if (!directExtraDimRefused) {
+                try {
+                    val written = Settings.Secure.putInt(
+                        context.contentResolver, EXTRA_DIM, if (extraDim) 1 else 0
+                    )
+                    if (written) isCurrentlyExtraDim = extraDim
+                    return written
+                } catch (e: SecurityException) {
+                    Timber.w(e, "Direct Extra Dim write rejected")
+                    if (!writeSecureSettingsPermission.hasPermissions(context)) return false
+                    extraDimRefusedOnBuild = Build.FINGERPRINT
+                }
             }
-            if (!force && isCurrentlyExtraDim == enabled) return true
-
-            val directResult = try {
-                Settings.Secure.putInt(context.contentResolver, EXTRA_DIM, if (enabled) 1 else 0)
-            } catch (e: SecurityException) {
-                Timber.w(e, "Direct Extra Dim write rejected; trying Shizuku")
-                null
-            }
-            if (directResult != null) {
-                if (directResult) isCurrentlyExtraDim = enabled
-                return directResult
-            }
-
-            if (!ShizukuUtils.canExecuteCommandsSilently()) {
-                Timber.w("Cannot change Extra Dim: Shizuku is unavailable or not authorized")
-                return false
-            }
-            pendingExtraDimWrite = enabled
-            latestExtraDimRequest = enabled
+            if (!ShizukuUtils.canExecuteCommandsSilently()) return false
+            shellWritePending = true
         }
 
         val appContext = context.applicationContext
         ShizukuUtils.executeCommand(
-            "settings put secure reduce_bright_colors_activated ${if (enabled) 1 else 0}"
+            "settings put secure $EXTRA_DIM ${if (extraDim) 1 else 0}"
         ) { success, output ->
-            var nextRequest: Boolean? = null
-            synchronized(extraDimWriteLock) {
-                pendingExtraDimWrite = null
-                if (success) {
-                    isCurrentlyExtraDim = enabled
-                } else {
-                    Timber.w("Extra Dim Shizuku write failed: %s", output)
+            mainHandler.post {
+                synchronized(extraDimLock) {
+                    shellWritePending = false
+                    if (success) isCurrentlyExtraDim = extraDim
+                    else Timber.w("Extra Dim Shizuku write failed: %s", output)
+                    if (desiredExtraDim != extraDim) setExtraDim(appContext, desiredExtraDim)
                 }
-                // If the desired state changed while Shizuku was running, apply the newest one.
-                val latest = latestExtraDimRequest
-                if (latest != enabled) nextRequest = latest
             }
-            nextRequest?.let { writeExtraDim(appContext, it) }
         }
-        return true // accepted for asynchronous execution, not yet confirmed
+        return true // Accepted for asynchronous execution.
     }
+
+    private val extraDimLock = Any()
+    private var shellWritePending = false
+    private var desiredExtraDim = false
 
     /**
      * Whether the [ScreenFilterOverlay] should be used, resolving [ScreenFilterMode.AUTO] against
@@ -652,7 +647,8 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
      * Whether one of the two secure settings effects (grayscale, extra dim) can run right now.
      */
     private fun isSystemFilterEnabled(context: Context): Boolean =
-        writeSecureSettingsPermission.hasPermissions(context) && (systemGrayscale || extraDim)
+        writeSecureSettingsPermission.hasPermissions(context) &&
+                (systemGrayscale || (extraDim && !isExtraDimRefused))
 
     /**
      * With the permission in hand, activation can only be blocked by every effect being switched
@@ -688,5 +684,18 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
             Settings.Secure.getInt(contentResolver, key, default)
         } catch (e: SecurityException) {
             default
+        }
+
+    /**
+     * Writes a secure settings key, false where the system refuses it. These writes run when the
+     * accessibility service starts, and an exception there takes the service down, and the app
+     * with it, since both run in one process.
+     */
+    private fun putSecureInt(contentResolver: ContentResolver, key: String, value: Int): Boolean =
+        try {
+            Settings.Secure.putInt(contentResolver, key, value)
+        } catch (e: SecurityException) {
+            Timber.w(e, "grayscale: the system refuses to write $key")
+            false
         }
 }
