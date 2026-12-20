@@ -1,0 +1,233 @@
+name: Fork upstream sync and APK
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: detoxdroid-fork-sync
+  cancel-in-progress: false
+
+env:
+  TARGET: fix/extra-dim-shizuku-fallback
+  UPSTREAM: https://github.com/flxapps/DetoxDroid.git
+
+jobs:
+  prepare:
+    if: github.repository == 'asla3/DetoxDroid' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      candidate: ${{ steps.merge.outputs.candidate }}
+      base: ${{ steps.merge.outputs.base }}
+      tag: ${{ steps.merge.outputs.tag }}
+      needed: ${{ steps.merge.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/extra-dim-shizuku-fallback
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge upstream locally
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+          git switch -c fork-sync-candidate
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags "$UPSTREAM" refs/heads/master
+          git merge --no-edit FETCH_HEAD
+          candidate=$(git rev-parse HEAD)
+          version=$(sed -nE 's/^[[:space:]]*versionName = "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="fork-v${version}-${candidate:0:12}"
+          printf 'candidate=%s\nbase=%s\ntag=%s\n' "$candidate" "$base" "$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets --jq '(.isDraft == false) and any(.assets[]; .name == "DetoxDroid-foss.apk")' | grep -qx true; then
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'needed=true' >> "$GITHUB_OUTPUT"
+          git bundle create "$RUNNER_TEMP/candidate.bundle" refs/heads/fork-sync-candidate
+      - uses: actions/upload-artifact@v4
+        if: steps.merge.outputs.needed == 'true'
+        with:
+          name: candidate-source
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-source
+          path: ${{ runner.temp }}/source
+      - name: Check out exact merge candidate
+        env:
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+        run: |
+          git clone --branch fork-sync-candidate "$RUNNER_TEMP/source/candidate.bundle" .
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -f app/src/test/java/com/flx_apps/digitaldetox/ForkExtraDimRegressionTest.kt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Run unit and fork regression tests
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testFossDebugUnitTest
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          reports = list(pathlib.Path("app/build/test-results/testFossDebugUnitTest").glob("TEST-*ForkExtraDimRegressionTest.xml"))
+          assert len(reports) == 1, "Fork regression tests did not run"
+          cases = {c.get("name"): c for c in ET.parse(reports[0]).getroot().findall("testcase")}
+          for name in ("hiddenSettingUsesShizukuAndRestoresGrayscaleAndDimOnExit",
+                       "leavingWhileShellEnableIsPendingQueuesDisable",
+                       "unavailableShizukuDoesNotPreventGrayscale"):
+              assert name in cases, f"Missing regression test: {name}"
+              assert not any(cases[name].find(t) is not None for t in ("failure", "error", "skipped")), f"Regression test did not pass: {name}"
+          PY
+      - name: Compile FOSS release
+        run: |
+          ./gradlew --no-daemon assembleFossRelease
+          mapfile -t apks < <(find app/build/outputs/apk/foss/release -maxdepth 1 -name '*.apk' -type f)
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" "$RUNNER_TEMP/unsigned.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-foss-apk
+          path: ${{ runner.temp }}/unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-test-reports
+          path: app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.needed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      # Only trusted default-branch code runs with a write token or signing secrets.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-foss-apk
+          path: ${{ runner.temp }}/apk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install signing tools
+        run: sdkmanager 'build-tools;36.0.0'
+      - name: Sign and verify APK
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.FORK_SIGNING_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Set SIGNING_KEY in Actions secrets}"
+          : "${KEY_ALIAS:?Set KEY_ALIAS in Actions secrets}"
+          : "${KEY_STORE_PASSWORD:?Set KEY_STORE_PASSWORD in Actions secrets}"
+          : "${KEY_PASSWORD:?Set KEY_PASSWORD in Actions secrets}"
+          umask 077
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$keystore"
+          unset SIGNING_KEY
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/zipalign" -P 16 -f 4 "$RUNNER_TEMP/apk/unsigned.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$RUNNER_TEMP/DetoxDroid-foss.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/DetoxDroid-foss.apk" > "$RUNNER_TEMP/cert.txt"
+          cat "$RUNNER_TEMP/cert.txt"
+          if [[ -n "$EXPECTED_CERT" ]]; then
+            actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/cert.txt")
+            normalize() { tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]'; }
+            test "$(printf '%s' "$actual" | normalize)" = "$(printf '%s' "$EXPECTED_CERT" | normalize)"
+          fi
+      - name: Advance tested branch and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch "$RUNNER_TEMP/source/candidate.bundle" refs/heads/fork-sync-candidate
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          remote=$(git ls-remote origin "refs/heads/$TARGET" | cut -f1)
+          if [[ "$remote" != "$BASE" && "$remote" != "$CANDIDATE" ]]; then
+            echo "Custom branch changed during the build; retry with its new head." >&2
+            exit 1
+          fi
+          git push origin "$CANDIDATE:refs/heads/$TARGET"
+          # A draft survives a final publication failure and can be retried safely.
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$CANDIDATE" --draft --title "DetoxDroid $TAG" --notes "Tested FOSS build with fork grayscale / Shizuku Extra Dim regression tests. Commit: $CANDIDATE"
+          fi
+          gh release upload "$TAG" "$RUNNER_TEMP/DetoxDroid-foss.apk" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  report:
+    needs: [prepare, build, publish]
+    if: always() && !cancelled() && needs.prepare.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Report failures or close resolved incident
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARE: ${{ needs.prepare.result }}
+          BUILD: ${{ needs.build.result }}
+          PUBLISH: ${{ needs.publish.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title='DetoxDroid automatic sync/build needs attention'
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [[ "$PREPARE" == failure || "$BUILD" == failure || "$PUBLISH" == failure ]]; then
+            if [[ -z "$issue" ]]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "An automatic sync, regression test, APK build, signing, or release step failed. Review the [workflow logs]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Prepare: $PREPARE, build: $BUILD, publish: $PUBLISH. Conflicts/test failures do not advance the custom branch."
+            fi
+          elif [[ -n "$issue" ]]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "Automatic update succeeded or the current release is already published."
+          fi
