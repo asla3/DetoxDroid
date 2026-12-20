@@ -177,7 +177,12 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
         get() = extraDimRefusedOnBuild == Build.FINGERPRINT
 
     val isExtraDimRefused: Boolean
-        get() = directExtraDimRefused && !ShizukuUtils.canExecuteCommandsSilently()
+        get() = directExtraDimRefused && !extraDimShellAvailable()
+
+    // Injectable shell boundary for JVM tests; production still uses the authorized Shizuku service.
+    internal var extraDimShellAvailable: () -> Boolean = { ShizukuUtils.canExecuteCommandsSilently() }
+    internal var extraDimShellExecute: (String, (Boolean, String) -> Unit) -> Unit =
+        { command, callback -> ShizukuUtils.executeCommand(command, callback) }
 
     /**
      * Whether the extra dim filter should be turned on when the grayscale filter is active.
@@ -572,12 +577,12 @@ object GrayscaleAppsFeature : Feature(), OnAppOpenedSubscriptionFeature,
                     extraDimRefusedOnBuild = Build.FINGERPRINT
                 }
             }
-            if (!ShizukuUtils.canExecuteCommandsSilently()) return false
+            if (!extraDimShellAvailable()) return false
             shellWritePending = true
         }
 
         val appContext = context.applicationContext
-        ShizukuUtils.executeCommand(
+        extraDimShellExecute(
             "settings put secure $EXTRA_DIM ${if (extraDim) 1 else 0}"
         ) { success, output ->
             mainHandler.post {
