@@ -11,7 +11,7 @@ The **Fork upstream sync and APK** workflow runs on the default branch (`master`
    - `KEY_STORE_PASSWORD` — keystore password.
    - `KEY_PASSWORD` — key password.
 3. Optionally create the Actions variable `FORK_SIGNING_CERT_SHA256` with the signing certificate SHA-256 fingerprint from your previous APK (`apksigner verify --print-certs previous.apk`). This rejects the wrong signing key.
-4. In Actions, select **Fork upstream sync and APK**, enable the workflow if prompted, then run it manually on `master`.
+4. In Actions, select **Fork upstream sync and APK**, enable the workflow if prompted, then run it manually on `master`. Uncheck **Sign and publish after tests** to validate without signing secrets; the unsigned artifact is for CI verification only.
 
 If you do not already have a suitable key, generate a private keystore locally (Java keytool), keep an offline backup, and add its secrets in the GitHub UI. For example:
 

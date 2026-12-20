@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Sign and publish after tests (uncheck for a validation-only build)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -125,7 +130,7 @@ jobs:
 
   publish:
     needs: [prepare, build]
-    if: needs.prepare.outputs.needed == 'true' && needs.build.result == 'success'
+    if: needs.prepare.outputs.needed == 'true' && needs.build.result == 'success' && (github.event_name == 'schedule' || inputs.publish_release)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -219,6 +224,7 @@ jobs:
           PREPARE: ${{ needs.prepare.result }}
           BUILD: ${{ needs.build.result }}
           PUBLISH: ${{ needs.publish.result }}
+          NEEDED: ${{ needs.prepare.outputs.needed }}
         shell: bash
         run: |
           set -euo pipefail
@@ -228,6 +234,6 @@ jobs:
             if [[ -z "$issue" ]]; then
               gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "An automatic sync, regression test, APK build, signing, or release step failed. Review the [workflow logs]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Prepare: $PREPARE, build: $BUILD, publish: $PUBLISH. Conflicts/test failures do not advance the custom branch."
             fi
-          elif [[ -n "$issue" ]]; then
+          elif [[ -n "$issue" && ( "$PUBLISH" == success || "$NEEDED" == false ) ]]; then
             gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "Automatic update succeeded or the current release is already published."
           fi
