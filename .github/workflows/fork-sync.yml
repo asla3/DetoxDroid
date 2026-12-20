@@ -24,7 +24,7 @@ env:
 jobs:
   prepare:
     if: github.repository == 'asla3/DetoxDroid' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       candidate: ${{ steps.merge.outputs.candidate }}
@@ -72,7 +72,7 @@ jobs:
   build:
     needs: prepare
     if: needs.prepare.outputs.needed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/download-artifact@v4
@@ -86,12 +86,32 @@ jobs:
           git clone --branch fork-sync-candidate "$RUNNER_TEMP/source/candidate.bundle" .
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test -f app/src/test/java/com/flx_apps/digitaldetox/ForkExtraDimRegressionTest.kt
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
       - name: Install Android SDK components
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          mkdir -p "$sdk"
+          manager=$(command -v sdkmanager || true)
+          if [[ -z "$manager" ]]; then
+            manager=$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f 2>/dev/null | head -n1 || true)
+          fi
+          if [[ -z "$manager" ]]; then
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$RUNNER_TEMP/android-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-tools.zip" -d "$RUNNER_TEMP/android-tools"
+            mkdir -p "$sdk/cmdline-tools"
+            mv "$RUNNER_TEMP/android-tools/cmdline-tools" "$sdk/cmdline-tools/fork-ci"
+            manager="$sdk/cmdline-tools/fork-ci/bin/sdkmanager"
+          fi
+          # yes may terminate via SIGPIPE after sdkmanager accepts all licenses.
+          set +o pipefail
+          yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null
+          set -o pipefail
+          "$manager" --sdk_root="$sdk" --install 'platforms;android-36' 'build-tools;36.0.0'
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Run unit and fork regression tests
         run: |
           chmod +x gradlew
@@ -131,7 +151,7 @@ jobs:
   publish:
     needs: [prepare, build]
     if: needs.prepare.outputs.needed == 'true' && needs.build.result == 'success' && (github.event_name == 'schedule' || inputs.publish_release)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
@@ -149,12 +169,32 @@ jobs:
         with:
           name: unsigned-foss-apk
           path: ${{ runner.temp }}/apk
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
       - name: Install signing tools
-        run: sdkmanager 'build-tools;36.0.0'
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          mkdir -p "$sdk"
+          manager=$(command -v sdkmanager || true)
+          if [[ -z "$manager" ]]; then
+            manager=$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f 2>/dev/null | head -n1 || true)
+          fi
+          if [[ -z "$manager" ]]; then
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$RUNNER_TEMP/android-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-tools.zip" -d "$RUNNER_TEMP/android-tools"
+            mkdir -p "$sdk/cmdline-tools"
+            mv "$RUNNER_TEMP/android-tools/cmdline-tools" "$sdk/cmdline-tools/fork-ci"
+            manager="$sdk/cmdline-tools/fork-ci/bin/sdkmanager"
+          fi
+          # yes may terminate via SIGPIPE after sdkmanager accepts all licenses.
+          set +o pipefail
+          yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null
+          set -o pipefail
+          "$manager" --sdk_root="$sdk" --install 'build-tools;36.0.0'
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Sign and verify APK
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
@@ -212,7 +252,7 @@ jobs:
   report:
     needs: [prepare, build, publish]
     if: always() && !cancelled() && needs.prepare.result != 'skipped'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       issues: write
